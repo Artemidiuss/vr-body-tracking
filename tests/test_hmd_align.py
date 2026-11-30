@@ -179,6 +179,131 @@ def test_follows_a_recenter_at_once():
     assert np.linalg.norm(al.x[1:4] - new_t0) < 0.03
 
 
+def _lying(link=(170.0, (0.2, 0.05, -0.05))):
+    """A link in use, and headset poses as it gives them: pose(yaw link, t0, body yaw, pitch, q)."""
+    d = np.array([0.0, 0.06, 0.09])
+    al = HmdAlign()
+    al.x = np.r_[np.radians(link[0]), link[1], 0.0, d]
+    al.target, al.ready, al.worn = al.x.copy(), True, True
+
+    def pose(yaw, t0, facing, q, pitch=-50.0):
+        e = np.array([pitch, facing + yaw, 4.0])
+        return Ry(np.radians(yaw)) @ q + t0 + unity_R(e) @ d, e
+    return al, pose
+
+
+def _recentred_link(yaw, t0, p, e):
+    """The link after a Quest recenter at the headset pose (p, e): the headset at xz 0 facing 0."""
+    R = unity_R(e)
+    f = np.arctan2(R[0, 2], R[2, 2])
+    new = Ry(-f) @ p
+    return yaw - np.degrees(f), Ry(-f) @ t0 - np.array([new[0], 0.0, new[2]])
+
+
+def _feed(al, pose, yaw, t0, facing, q, t_from, n, dt=0.04, turn=0.0):
+    for i in range(n):
+        al.headset_sample(t_from + i * dt, *pose(yaw, t0, facing + turn * i * dt, q))
+    return t_from + n * dt
+
+
+def test_follows_a_recenter_that_only_turns():
+    """Game 25.11: lying at the origin, the Quest turned the space 71 deg about the head with a
+    step of 7 cm, under any threshold of movement. The landing (xz 0, facing 0) tells."""
+    al, pose = _lying()
+    yaw, t0 = 170.0, np.array([0.2, 0.05, -0.05])
+    q = np.array([0.2, 0.5, 0.0])
+    t = _feed(al, pose, yaw, t0, -100.0, q, 0.0, 30)
+    p, e = pose(yaw, t0, -100.0, q)
+    yaw, t0 = _recentred_link(yaw, t0, p, e)
+    _feed(al, pose, yaw, t0, -100.0, q, t, 3)
+    assert al.space_jumps == 1
+    assert abs((al.yaw_deg() - yaw + 180) % 360 - 180) < 0.5
+    assert np.linalg.norm(al.x[1:4] - t0) < 0.01
+
+
+def test_recenter_while_the_head_turns():
+    """20.11 25.9 min: the head was turning ~180 deg/s when the space turned. Its own turning
+    between the two samples is not the space's."""
+    al, pose = _lying()
+    yaw, t0 = 170.0, np.array([0.0, 0.05, 0.0])
+    q = np.array([0.02, 0.5, 0.02])
+    n, rate = 8, 150.0
+    t = _feed(al, pose, yaw, t0, -140.0, q, 0.0, n, dt=0.03, turn=rate)
+    f = -140.0 + rate * n * 0.03                             # where the head is when the next sample comes
+    p, e = pose(yaw, t0, f - rate * 0.015, q)                # the recenter, half way between the samples
+    yaw, t0 = _recentred_link(yaw, t0, p, e)
+    _feed(al, pose, yaw, t0, f, q, t, 3, dt=0.03, turn=rate)
+    assert al.space_jumps == 1
+    assert abs((al.yaw_deg() - yaw + 180) % 360 - 180) < 1.5
+
+
+def test_recenter_with_a_half_updated_sample():
+    """25.11 147.4 min: a sample with the new yaw and a position 60 cm off, then the landing."""
+    al, pose = _lying()
+    yaw, t0 = 170.0, np.array([0.2, 0.05, -0.05])
+    q = np.array([0.2, 0.5, 0.0])
+    t = _feed(al, pose, yaw, t0, -150.0, q, 0.0, 30)
+    p, e = pose(yaw, t0, -150.0, q)
+    yaw, t0 = _recentred_link(yaw, t0, p, e)
+    p2, e2 = pose(yaw, t0, -150.0, q)
+    al.headset_sample(t, p2 + [0.53, 0.0, -0.29], e2)
+    _feed(al, pose, yaw, t0, -150.0, q, t + 0.06, 3)
+    assert al.space_jumps == 1
+    assert abs((al.yaw_deg() - yaw + 180) % 360 - 180) < 0.5
+    assert np.linalg.norm(al.x[1:4] - t0) < 0.01
+
+
+def test_what_is_not_a_recenter():
+    """Passing the origin facing 0 in the middle of a turn, a headset that comes up in a default
+    pose (tilt 32 -> 0 deg, 11 cm lower, 20.11 55.7 min), a head turn that is only fast."""
+    al, pose = _lying((0.0, (0.0, 0.0, 0.0)))
+    z = np.zeros(3)
+    d = np.array([0.0, 0.06, 0.09])
+    q0 = np.array([0.0, 0.5, 0.0])
+    for rate in (60.0, 200.0, 350.0):                        # a steady turn through yaw 0 at the origin
+        n = int(120 / rate / 0.03)
+        for i in range(n):
+            f = -60 + rate * i * 0.03
+            e = np.array([-20.0, f, 2.0])
+            p = np.array([0.0, 0.6, 0.0])
+            al.headset_sample(rate * 100 + i * 0.03, p, e)
+    for j, back in enumerate((0.0, 3.5)):                    # a turn that stops, or turns back, at yaw 0 (25.11 40.7 min)
+        for i in range(8):
+            al.headset_sample(5e5 + j * 10 + i * 0.04, np.array([0.0, 0.6, 0.0]), np.array([-20.0, 33.0 - 4.7 * i, 2.0]))
+        al.headset_sample(5e5 + j * 10 + 0.32, np.array([0.0, 0.6, 0.0]), np.array([-20.0, 0.1 + back, 2.0]))
+    for i in range(20):                                      # still, tilted, off yaw 0; then a default pose
+        al.headset_sample(1e6 + i * 0.04, np.array([0.02, 1.53, 0.03]), np.array([31.0, 12.0, 0.0]))
+    al.headset_sample(1e6 + 20 * 0.04, np.array([0.0, 1.42, 0.0]), z)
+    assert al.space_jumps == 0
+
+
+def test_frames_from_before_a_recenter_are_not_learned():
+    """Camera frames come ~0.15 s late: those taken before the space moved meet a headset pose
+    of the old space and are left out. The space turns about the head root here, so nothing
+    else about those pairs looks wrong."""
+    yaw, q = 170.0, np.array([0.2, 0.5, 0.0])
+    d = np.array([0.0, 0.06, 0.09])
+    R = unity_R([-50.0, -100.0 + yaw, 4.0])
+    f = np.arctan2(R[0, 2], R[2, 2])
+    t0 = -(Ry(-f) @ R @ d) - Ry(np.radians(yaw)) @ q         # the head root where a recenter leaves it
+    t0[1] = 0.05
+    al, pose = _lying((yaw, t0))
+    t = _feed(al, pose, yaw, t0, -100.0, q, 0.0, 30)
+    old = pose(yaw, t0, -100.0, q)
+    for i in range(20):                                      # _motion needs a few frames
+        al.add(0.4 + i / 30, q + [0.001 * i, 0, 0], lambda tq: old)
+    n = len(al.pairs)
+    assert n > 5
+    yaw, t0 = _recentred_link(yaw, t0, *old)
+    _feed(al, pose, yaw, t0, -100.0, q, t, 2)
+    for i in range(4):
+        al.add(t - al.LAG - 0.12 + i / 30, q + [0.02 + 0.001 * i, 0, 0], lambda tq: old)
+    assert len(al.pairs) == n and al.space_jumps == 1
+    new = pose(yaw, t0, -100.0, q)
+    al.add(t - al.LAG + 0.05, q + [0.024, 0, 0], lambda tq: new)     # taken after it: learned again
+    assert len(al.pairs) == n + 1
+
+
 def test_lying_is_not_learned_from():
     """Lying, the cameras' head is a few cm off and the player barely moves: fits there put the
     body 11-17 cm off (§46). Pairs with the torso not upright are not learned from, so a link

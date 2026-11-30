@@ -45,6 +45,16 @@ def Rz(a):
     return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
 
 
+def _turn(M) -> float:
+    """The turn about the vertical in a rotation (exact when there is no other)."""
+    return float(np.arctan2(M[0, 2] - M[2, 0], M[0, 0] + M[2, 2]))
+
+
+def _facing(R) -> float:
+    """Where the headset looks, about the vertical (radians)."""
+    return float(np.arctan2(R[0, 2], R[2, 2]))
+
+
 def unity_R(euler_deg) -> np.ndarray:
     """Unity eulerAngles (x, y, z degrees) -> rotation matrix (Ry Rx Rz)."""
     x, y, z = np.radians(euler_deg)
@@ -76,7 +86,10 @@ class HmdAlign:
         self._resets = 0                      # T-pose resets so far (a fit started before one is dropped)
         self._on_since = self._off_since = None
         self._last_h = None                   # previous headset sample (t, p, R)
+        self._hist = collections.deque()      # headset samples of the last 0.2 s before any unexplained step
+        self._stepped = False                 # the previous sample was such a step
         self._jump = None                     # a space jump waiting for the cameras' word
+        self._moved_t = -1e9                  # headset time of the last move of the space
         self.space_jumps = 0
         self.lock = threading.Lock()
 
@@ -109,6 +122,8 @@ class HmdAlign:
         p, e = np.asarray(h[0], float), np.asarray(h[1], float)
         R = unity_R(e)
         with self.lock:
+            if t_cap + self.LAG < self._moved_t:     # a frame from before the space moved: its headset
+                return                               # pose is still in the old space
             if self._jump is not None and self.x is not None:
                 self._judge_jump(t_cap + self.LAG, q, p, R)
             root = p - R @ (self.x[5:8] if self.x is not None else self.D0)
@@ -151,27 +166,83 @@ class HmdAlign:
 
     # ---------------- VRChat's space jumps (a Quest recenter)
     JUMP_M = 0.12        # head root step between two samples <= 0.1 s apart that no head makes
+    LAND_M, LAND_DEG = 0.01, 2.5     # a recenter lands the headset at x, z = 0 facing 0, this close
+    TURN_DEG = 5.0       # a smaller turn than this is not followed (and hardly shows)
+    OWN_DEG = 5.0        # the head turning faster than this per sample: cannot tell
+    TILT_DEG, RISE_M = 3.0, 0.03     # a recenter turns the space about the vertical only
 
     def headset_sample(self, t: float, p, euler) -> None:
         """Every headset pose as it arrives. A Quest recenter (by hand, or by the headset itself:
-        lying down) moves VRChat's tracking space in one sample: the head lands at the origin
-        facing yaw 0 while the body did not move. The link then sends every tracker 20-60 cm
-        off (game 19.11 23:23: three times, until a T-pose; ARCHITECTURE §44). Two samples in a
-        row whose head roots are > JUMP_M apart (playing: < 10 cm, 8 h of logs; the jumps 19-62)
-        give the move of the space; the cameras confirm it (add) before the link follows."""
+        lying down) moves VRChat's tracking space in one sample: the headset lands at the origin
+        facing yaw 0, its tilt and height as they were, while the body did not move. The link then
+        sends every tracker off until a T-pose (§44). Often the space only turns about the head
+        (up to 107 deg with a step of 1-8 cm, game 25.11 00:16), so it is the landing that tells:
+        the link follows it at once (_recentred). Any other step no head makes (> JUMP_M; playing:
+        < 10 cm, 8 h of logs) is followed once the cameras confirm it (add -> _judge_jump)."""
         p = np.asarray(p, float)
         R = unity_R(euler)
         with self.lock:
             last, self._last_h = self._last_h, (t, p, R)
             if last is None or self.x is None or t - last[0] > 0.1:
+                self._restart_hist(t, p, R)
+                return
+            moved = self._recentred(t, p, R)
+            if moved is not None:
+                self._jump = None
+                self._move_space(t, *moved)
+                self._restart_hist(t, p, R)
                 return
             d = self.x[5:8]
             r1, r2 = last[1] - last[2] @ d, p - R @ d
-            if np.linalg.norm(r2 - r1) < self.JUMP_M:
+            if np.linalg.norm(r2 - r1) >= self.JUMP_M:
+                a = _turn(R @ last[2].T)               # the head itself barely turns in 0.1 s
+                self._jump = (t, a, r2 - Ry(a) @ r1, [])
+                self._stepped = True                   # _hist stays as it was before the step
                 return
-            M = R @ last[2].T                          # the head itself barely turns in 0.1 s
-            a = float(np.arctan2(M[0, 2] - M[2, 0], M[0, 0] + M[2, 2]))
-            self._jump = (t, a, r2 - Ry(a) @ r1, [])
+            if self._stepped:
+                self._restart_hist(t, p, R)
+                return
+            self._hist.append((t, p, R))
+            while t - self._hist[0][0] > 0.2:
+                self._hist.popleft()
+
+    def _restart_hist(self, t, p, R):
+        self._hist.clear()
+        self._hist.append((t, p, R))
+        self._stepped = False
+
+    def _recentred(self, t, p, R):
+        """(turn, shift) of the space if this sample is a recenter's landing, else None. Compared
+        with the last sample before any unexplained step: once in a while a sample with the new
+        yaw and a wrong position comes first (25.11 147.4 min, 60 cm off).
+        Between the two samples the head moves on by itself: as it did over the last 0.2 s, or
+        it stops, or half as fast again. Only a turn (or a step) outside that is the space's."""
+        if not self._hist or t - self._hist[-1][0] > 0.15:
+            return None
+        t0, p0, R0 = self._hist[-1]
+        th, ph, Rh = self._hist[0]
+        k = (t - t0) / (t0 - th) if t0 - th > 0.03 else 0.0
+        own = k * _turn(R0 @ Rh.T)
+        own_f = k * _turn(Ry(_facing(R0)) @ Ry(_facing(Rh)).T)   # its facing: lying, not the same as its turn
+        own_m = k * np.hypot(p0[0] - ph[0], p0[2] - ph[2])
+        if max(abs(own), abs(own_f)) > np.radians(self.OWN_DEG):
+            return None
+        if (np.hypot(p[0], p[2]) > self.LAND_M + 1.5 * own_m
+                or abs(_facing(R)) > np.radians(self.LAND_DEG) + 1.5 * abs(own_f)):
+            return None
+        M = R @ R0.T
+        full = _turn(M)
+        turn = np.radians(self.TURN_DEG)
+        d = self.x[5:8]
+        r1, r2 = p0 - R0 @ d, p - R @ d
+        if (min(0.0, 1.5 * own) - turn < full < max(0.0, 1.5 * own) + turn
+                and np.linalg.norm(r2 - r1) < self.JUMP_M):
+            return None
+        tilt = np.arccos(np.clip((np.trace(Ry(full).T @ M) - 1) / 2, -1, 1))
+        if tilt > np.radians(self.TILT_DEG) or abs(r2[1] - r1[1]) > self.RISE_M:
+            return None
+        a = float(np.angle(np.exp(1j * (full - own))))
+        return a, r2 - Ry(a) @ r1
 
     def _judge_jump(self, t_h, q, p, R):
         """Our head vs the headset after a candidate jump: the link as it is, and moved with the
@@ -195,10 +266,11 @@ class HmdAlign:
         old, new = np.median(votes, axis=0)
         self._jump = None
         if old > 0.10 and new < 0.5 * old:
-            self._move_space(a, c)
+            self._move_space(t_j, a, c)
 
-    def _move_space(self, a, c):
+    def _move_space(self, t, a, c):
         """Everything kept in VRChat's old space, re-expressed in the new one (lock held)."""
+        self._moved_t = t
         Ra = Ry(a)
         for x in (self.x, self.target):
             if x is not None:
@@ -262,7 +334,7 @@ class HmdAlign:
         with self.lock:
             pairs = list(self.pairs)[::max(1, -(-len(self.pairs) // self.FIT_PAIRS))]
             x_in_use = None if self.x is None else self.x.copy()
-            resets = self._resets
+            moves = (self._resets, self.space_jumps)
         if len(pairs) < 150:
             return False
         q = np.array([p[1] for p in pairs])
@@ -305,7 +377,7 @@ class HmdAlign:
             return False                         # not a usable fit (headset off most of the window?)
         new = full(best.x)
         with self.lock:
-            if self._resets != resets:           # a T-pose reset the link meanwhile: its data are newer
+            if (self._resets, self.space_jumps) != moves:   # a T-pose or a recenter meanwhile: these data are old
                 return False
             if self.x is not None:
                 big = (abs(np.angle(np.exp(1j * (new[0] - self.x[0])))) > np.radians(5)
