@@ -1070,7 +1070,7 @@ class Engine:
             return {"error": f"Не в мережі: {', '.join(off)}"}
         self._cancel.clear()
         secs = float(self.settings["calib_seconds"])
-        self.calib = {"state": "countdown", "t_start": time.time() + 3, "seconds": secs}
+        self.calib = {"state": "countdown", "t_start": time.time() + 10, "seconds": secs}
         self._remeter()
         threading.Thread(target=self._calibrate, args=(secs,), daemon=True).start()
         return {"ok": True}
